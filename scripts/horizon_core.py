@@ -25,6 +25,12 @@ Contents
 5. ``load_static_scanner`` and ``export_scans``: re-load a checkpoint and
    write the files the viewer reads.
 
+Checkpoint format 8 (notebook 05 from 23 Nov 2026) adds the land-cover
+inputs: the ``landcover`` leaf (habitat match between a species' range
+and the target, from the 2015 land-cover shares of notebook 01) and the
+target's land-cover shares in the location context. Formats 4-7 load
+without them.
+
 Requires: torch, torch_geometric, numpy, pandas, tqdm (matplotlib only for
 ``plot_saliency_map``; pygbif only for the live GBIF check;
 country_converter only when the GRIIS file has no ISO3 column).
@@ -47,7 +53,7 @@ from torch_geometric.nn import GATv2Conv, HeteroConv, SAGEConv
 from tqdm.auto import tqdm
 
 # Checkpoint formats this file can read (written by notebook 05).
-SUPPORTED_CHECKPOINT_FORMATS = (4, 5, 6)
+SUPPORTED_CHECKPOINT_FORMATS = (4, 5, 6, 7, 8)
 
 
 # ======================================================================
@@ -65,8 +71,14 @@ def slugify(text):
 
 
 def pretty_feature(column):
-    """Readable label for a feature column (used in the viewer)."""
+    """Readable label for a feature column (used in the viewer).
+
+    ``lc_cropland`` becomes "land cover: cropland" (share of the
+    location's land area, notebook 01).
+    """
     label = re.sub(r"^log1p_", "", column)
+    if label.startswith("lc_"):
+        return "land cover: " + label[3:].replace("_", " ")
     label = re.sub(r"^wc_bio\d\d_", "", label)
     label = re.sub(r"^wc_", "", label)
     return label.replace("_", " ")
@@ -163,6 +175,267 @@ def relabel_groups(info):
         int((old.to_numpy() != np.asarray(new, dtype=object)).sum())
         if old is not None else len(out))
     return out
+
+
+# ----------------------------------------------------------------------
+# Taxonomy tree: gaps in the ranks
+# ----------------------------------------------------------------------
+# The Backbone leaves ranks out for some groups (ray-finned fishes have
+# no class: their orders hang directly under Chordata). A tree built rank
+# by rank then cuts such a group off above the gap. ``fill_rank_gaps``
+# puts a placeholder node in every gap, named after the nearest ancestor
+# that exists, so each taxon still reaches its kingdom and taxa sharing a
+# gap share the placeholder (all classless chordates share one "class").
+def placeholder_id(ancestor_id):
+    """ID of the placeholder node under ``ancestor_id`` (a negative int).
+
+    GBIF keys are positive and unique across ranks, so ``-ancestor_id``
+    is unique within every rank.
+    """
+    return -int(ancestor_id)
+
+
+def fill_rank_gaps(frame, ranks, name_columns=None):
+    """Fill missing rank IDs with placeholders of the nearest ancestor.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        One row per taxon with ``<rank>_id`` columns (nullable ints).
+    ranks : list of str
+        Ranks from low to high, e.g. ``["genus", ..., "kingdom"]``.
+    name_columns : dict, optional
+        ``{rank: name column}`` used to name the placeholders.
+
+    Returns
+    -------
+    (pandas.DataFrame, dict)
+        A copy with the gaps filled (a gap above the highest known rank
+        stays empty), and ``{(rank, placeholder id): name}``; the name is
+        "<nearest ancestor> (unassigned)".
+        ``.attrs["gaps_filled"]`` counts the filled cells per rank.
+    """
+    out = frame.copy()
+    names, filled = {}, {}
+    name_columns = name_columns or {}
+    ids = {r: pd.to_numeric(out[f"{r}_id"], errors="coerce")
+           for r in ranks}
+    for i, rank in enumerate(ranks[:-1]):
+        missing = ids[rank].isna()
+        if not missing.any():
+            continue
+        # nearest higher rank that is known, per row
+        anc_id = pd.Series(np.nan, index=out.index)
+        anc_rank = pd.Series(None, index=out.index, dtype=object)
+        for higher in reversed(ranks[i + 1:]):
+            known = ids[higher].notna()
+            anc_id = anc_id.where(~known, ids[higher])
+            anc_rank = anc_rank.where(~known, higher)
+        fill = missing & anc_id.notna()
+        if not fill.any():
+            continue
+        ids[rank] = ids[rank].where(~fill, -anc_id)
+        filled[rank] = int(fill.sum())
+        for aid, arank, row in zip(anc_id[fill], anc_rank[fill],
+                                   out.index[fill]):
+            key = (rank, placeholder_id(aid))
+            if key not in names:
+                col = name_columns.get(arank)
+                aname = (out.at[row, col] if col and col in out.columns
+                         else None)
+                aname = aname if isinstance(aname, str) and aname else (
+                    f"{arank} {int(aid)}")
+                names[key] = f"{aname} (unassigned)"
+    for rank in ranks:
+        out[f"{rank}_id"] = ids[rank].astype("Int64")
+    out.attrs["gaps_filled"] = filled
+    return out, names
+
+
+def majority_parent(links):
+    """One parent per child: the most frequent, ties to the lowest ID.
+
+    Parameters
+    ----------
+    links : pandas.DataFrame
+        ``child`` and ``parent`` columns, one row per observation.
+
+    Returns
+    -------
+    (pandas.DataFrame, int)
+        Unique ``child`` -> ``parent`` rows and the number of children
+        that had more than one parent.
+    """
+    counts = (links.groupby(["child", "parent"]).size()
+              .rename("n").reset_index())
+    n_conflicts = int((counts.groupby("child").size() > 1).sum())
+    best = (counts.sort_values(["child", "n", "parent"],
+                               ascending=[True, False, True])
+            .drop_duplicates("child")[["child", "parent"]]
+            .reset_index(drop=True))
+    return best, n_conflicts
+
+
+# ----------------------------------------------------------------------
+# Pathway prior: which trade channels can carry which kind of organism
+# ----------------------------------------------------------------------
+# A soft, documented assumption (see model_training_metadata.md). Each
+# species gets a pathway *profile* from its taxonomy; each profile lists
+# the channels (notebook 02) that can plausibly carry it. Other channels
+# get the weight PATHWAY_PRIOR_FLOOR in the species gate of the trade
+# stream (sigmoid(learned + log prior)), so they start damped but the
+# data can still open them. Main sources: Hulme et al. 2008, J Appl Ecol
+# 45: 403-414 (pathway categories); Liebhold et al. 2012, Front Ecol
+# Environ 10: 135-143 (live plants); Meurisse et al. 2019, J Pest Sci
+# 92: 13-27 (wood and wood packaging); Medlock et al. 2012, Vector-Borne
+# Zoonotic Dis 12: 435-447 (container mosquitoes and used tyres).
+ALL_PATHWAY_CHANNELS = (
+    "plants_for_planting", "cut_flowers_foliage", "live_terrestrial_animals",
+    "live_aquatic_animals", "fresh_fruit_vegetables", "grain_seeds_legumes",
+    "roundwood_sawnwood", "wood_packaging", "containerised_goods",
+    "used_tyres", "growing_media")
+PATHWAY_PROFILES = {
+    # seeds and propagules: planting material, contaminated produce,
+    # grain and soil, and stowaways on vehicles / containers
+    "plant": {"plants_for_planting", "cut_flowers_foliage",
+              "fresh_fruit_vegetables", "grain_seeds_legumes",
+              "growing_media", "containerised_goods"},
+    # fungi, oomycetes, bacteria, viruses: on almost any living or wooden
+    # commodity and on animals
+    "microbe": set(ALL_PATHWAY_CHANNELS) - {"used_tyres"},
+    # bark and wood borers (and the pine wood nematode)
+    "wood_borer": {"roundwood_sawnwood", "wood_packaging",
+                   "plants_for_planting", "containerised_goods"},
+    # container-breeding mosquitoes
+    "mosquito": {"used_tyres", "plants_for_planting", "cut_flowers_foliage",
+                 "containerised_goods"},
+    # other insects, mites, spiders: plant pests, produce and soil
+    # contaminants, hitchhikers
+    "arthropod": {"plants_for_planting", "cut_flowers_foliage",
+                  "fresh_fruit_vegetables", "grain_seeds_legumes",
+                  "growing_media", "containerised_goods"},
+    # earthworms, springtails, centipedes, millipedes, woodlice,
+    # terrestrial flatworms, nematodes: soil of potted plants
+    "soil_invertebrate": {"plants_for_planting", "growing_media",
+                          "cut_flowers_foliage", "fresh_fruit_vegetables",
+                          "containerised_goods"},
+    # snails and slugs: land and water
+    "gastropod": {"plants_for_planting", "growing_media",
+                  "cut_flowers_foliage", "fresh_fruit_vegetables",
+                  "containerised_goods", "live_aquatic_animals"},
+    # aquatic invertebrates: aquaculture and aquarium trade, and shipping
+    # (containerised goods stand in for shipping volume)
+    "aquatic_invertebrate": {"live_aquatic_animals", "containerised_goods",
+                             "plants_for_planting"},
+    "fish": {"live_aquatic_animals", "containerised_goods"},
+    "herp": {"live_terrestrial_animals", "plants_for_planting",
+             "fresh_fruit_vegetables", "containerised_goods"},
+    "bird": {"live_terrestrial_animals", "containerised_goods"},
+    "mammal": {"live_terrestrial_animals", "containerised_goods",
+               "grain_seeds_legumes", "fresh_fruit_vegetables"},
+    # taxonomy unknown: no assumption
+    "unknown": set(ALL_PATHWAY_CHANNELS),
+}
+WOOD_BORER_FAMILIES = {
+    "Cerambycidae", "Buprestidae", "Bostrichidae", "Ptinidae",
+    "Anobiidae", "Lyctidae", "Siricidae", "Xiphydriidae", "Platypodidae",
+    "Scolytidae", "Kalotermitidae", "Rhinotermitidae", "Termitidae",
+    "Aphelenchoididae"}
+SOIL_TAXA = {  # class or order names
+    "Clitellata", "Oligochaeta", "Collembola", "Entognatha", "Chilopoda",
+    "Diplopoda", "Symphyla", "Pauropoda", "Protura", "Diplura",
+    "Isopoda", "Tricladida", "Nematoda", "Chromadorea", "Secernentea",
+    "Enoplea"}
+AQUATIC_PHYLA = {"Cnidaria", "Porifera", "Bryozoa", "Ctenophora",
+                 "Echinodermata", "Brachiopoda", "Entoprocta"}
+AQUATIC_CLASSES = {"Bivalvia", "Polychaeta", "Ascidiacea", "Thecostraca",
+                   "Hexanauplia", "Copepoda", "Branchiopoda", "Ostracoda",
+                   "Maxillopoda", "Cephalopoda"}
+
+
+def _text(value):
+    """String value, '' for missing."""
+    return "" if _missing(value) else str(value)
+
+
+def pathway_profile(kingdom, phylum=None, class_name=None, order=None,
+                    family=None, genus=None):
+    """Pathway profile of a taxon (a key of PATHWAY_PROFILES).
+
+    Parameters
+    ----------
+    kingdom, phylum, class_name, order, family, genus : str or None
+        GBIF Backbone names.
+
+    Returns
+    -------
+    str
+    """
+    k, p, c = _text(kingdom), _text(phylum), _text(class_name)
+    o, f, g = _text(order), _text(family), _text(genus)
+    if not k:
+        return "unknown"
+    if k == "Plantae":
+        return "plant"
+    if k != "Animalia":
+        return "microbe"
+    if f in WOOD_BORER_FAMILIES or g == "Bursaphelenchus":
+        return "wood_borer"
+    if f == "Culicidae":
+        return "mosquito"
+    if (c in SOIL_TAXA or o in SOIL_TAXA
+            or (p in {"Nematoda", "Annelida"} and c != "Polychaeta")):
+        return "soil_invertebrate"
+    if p == "Platyhelminthes":
+        return "soil_invertebrate" if o == "Tricladida" else "unknown"
+    if c == "Gastropoda":
+        return "gastropod"
+    if p in AQUATIC_PHYLA or c in AQUATIC_CLASSES:
+        return "aquatic_invertebrate"
+    if c == "Malacostraca":  # crayfish, crabs, amphipods (not woodlice)
+        return "aquatic_invertebrate"
+    group = frontend_group(k, c, p)
+    if group in ("fish", "herp", "bird", "mammal"):
+        return group
+    if p == "Arthropoda":
+        return "arthropod"
+    return "unknown"
+
+
+def pathway_prior_matrix(info, channel_names, floor=0.1):
+    """Species x channel prior weights for the trade stream's gate.
+
+    Parameters
+    ----------
+    info : pandas.DataFrame
+        Species table with ``kingdom``, ``phylum``, ``class``, ``order``,
+        ``family`` (and optionally ``genus``).
+    channel_names : list of str
+        Model channels, ``<base>__<window>`` (notebook 05, Step 4).
+    floor : float
+        Weight of a channel the profile does not list, in (0, 1].
+
+    Returns
+    -------
+    (numpy.ndarray, list of str)
+        Weights (float32, 1 = plausible, ``floor`` = implausible) and the
+        profile of every species. A base channel that no profile knows
+        (a renamed channel) gets 1 for every species.
+    """
+    check(0.0 < floor <= 1.0, "The pathway-prior floor must be in (0, 1].")
+    col = {r: (info[r] if r in info.columns
+               else pd.Series(None, index=info.index))
+           for r in ("kingdom", "phylum", "class", "order", "family",
+                     "genus")}
+    profiles = [pathway_profile(*vals) for vals in zip(
+        col["kingdom"], col["phylum"], col["class"], col["order"],
+        col["family"], col["genus"])]
+    bases = [name.split("__")[0] for name in channel_names]
+    known = set(ALL_PATHWAY_CHANNELS)
+    lookup = {prof: np.array([1.0 if (b not in known or b in chans)
+                              else floor for b in bases], dtype=np.float32)
+              for prof, chans in PATHWAY_PROFILES.items()}
+    return np.stack([lookup[p] for p in profiles]), profiles
 
 
 IDENTITY_CALIBRATION = {"slope": 1.0, "intercept": 0.0, "fitted": False}
@@ -283,7 +556,7 @@ def fit_score_calibration(logits, is_positive, weight=None, n_iter=100):
 # 1. Model architecture
 # ======================================================================
 LEAF_NAMES = ["sp_emb", "co_latent", "co_graph", "niche_mean", "niche_std",
-              "target_climate", "koppen", "proximity", "context",
+              "target_climate", "koppen", "landcover", "proximity", "context",
               "trade_import", "trade_export", "trade_source", "biotic"]
 PAIR_LEAVES = [n for n in LEAF_NAMES if n != "sp_emb"]
 TAXONOMY_PREFIXES = ("belongs_to_", "has_")  # edges kept by DropEdge
@@ -423,8 +696,14 @@ class RelationalEcologicalGNN(nn.Module):
             out[et] = w.to(ei.device).float().view(-1, 1)
         return out
 
-    def inputs(self, x_dict):
-        """Project the node features of every type to the embedding size."""
+    def inputs(self, x_dict, node_ids=None):
+        """Project the node features of every type to the embedding size.
+
+        ``node_ids`` ({node type: LongTensor}) gives the graph row of
+        every node passed in, when ``x_dict`` holds only part of the
+        nodes (a subgraph); the learned per-node vectors are then taken
+        from those rows. Default: all nodes, in graph order.
+        """
         x = {}
         for nt, feats in x_dict.items():
             if nt == "species":
@@ -434,7 +713,10 @@ class RelationalEcologicalGNN(nn.Module):
             else:
                 h = feats
             if nt in self.node_embedding:
-                h = h + self.node_embedding[nt]
+                vec = self.node_embedding[nt]
+                if node_ids is not None and nt in node_ids:
+                    vec = vec[node_ids[nt]]
+                h = h + vec
             x[nt] = h
         return x
 
@@ -450,16 +732,19 @@ class RelationalEcologicalGNN(nn.Module):
                    edge_attr_dict=self.edge_attributes(edges, weights))
         return {k: v + own[k](x[k]) for k, v in out.items()}
 
-    def forward(self, x_dict, edge_index_dict, edge_weight_dict=None):
+    def forward(self, x_dict, edge_index_dict, edge_weight_dict=None,
+                node_ids=None):
         """Return a dict of node embeddings per node type.
 
         ``edge_weight_dict`` replaces the stored ``edge_weight`` for this
         call (used when only part of the edges is passed in).
+        ``node_ids``: graph rows of the nodes in ``x_dict`` when it is a
+        subgraph (see :meth:`inputs`).
         """
         weights = (self.edge_weight if edge_weight_dict is None
                    else edge_weight_dict)
         edges, weights = self.drop_edges(edge_index_dict, weights or {})
-        x = self.inputs(x_dict)
+        x = self.inputs(x_dict, node_ids)
         if self.training:
             x = {k: self.feature_dropout(v) for k, v in x.items()}
         h = self.propagate(self.conv1, self.self1, x, edges, weights)
@@ -470,22 +755,46 @@ class RelationalEcologicalGNN(nn.Module):
                 for k in h}
 
 
+TRADE_GATINGS = ("product", "all")
+
+
 class TradePathwayEncoder(nn.Module):
     """Fuse import, routed export and source exporter strength.
 
     Channel attention weights the import x export interaction per
     channel. With ``sp_dim > 0`` the attention also sees a compressed
-    species embedding, so the weight of a pathway depends on the species:
-    used tyres can matter for a mosquito and not for a tree. Without it
-    the attention depends on the trade vectors only. ``src_dim = 0``
-    drops the exporter-strength input.
+    species embedding. ``src_dim = 0`` drops the exporter-strength input.
+
+    ``gating`` decides which inputs a species can switch off:
+
+    ``"product"`` (checkpoints up to format 6)
+        Only the import x export product is weighted. Import strength,
+        trade routed from the range and exporter strength enter the
+        encoder unweighted, for every species alike, so a channel such
+        as wood packaging can drive the score of an earthworm.
+    ``"all"``
+        A **species gate** (one weight in (0, 1) per channel, from the
+        species embedding only) multiplies every channel-specific input:
+        import strength, routed trade, their product and the exporter
+        strength. A pathway that cannot carry a species is switched off
+        for it everywhere in the stream. With ``prior`` (see
+        :func:`pathway_prior_matrix`) the gate is
+        ``sigmoid(learned + log(prior))``: a channel the taxonomy marks
+        as implausible starts strongly damped, but the data can still
+        open it (the prior is soft, not a mask).
     """
 
     def __init__(self, num_channels, latent_dim, hidden_dim=32, src_dim=0,
-                 sp_dim=0, sp_hidden=16):
+                 sp_dim=0, sp_hidden=16, gating="product"):
         super().__init__()
+        check(gating in TRADE_GATINGS,
+              f"trade gating must be one of {TRADE_GATINGS}")
+        check(src_dim % num_channels == 0,
+              "src_dim must be a multiple of the number of channels")
         self.src_dim = src_dim
         self.sp_dim = sp_dim
+        self.gating = gating
+        self.num_channels = num_channels
         self.encoder = nn.Sequential(
             nn.Linear(num_channels * 3 + src_dim, hidden_dim), nn.GELU(),
             nn.LayerNorm(hidden_dim),
@@ -498,9 +807,47 @@ class TradePathwayEncoder(nn.Module):
         self.channel_attn = nn.Sequential(
             nn.Linear(num_channels * 2 + (sp_hidden if sp_dim > 0 else 0),
                       num_channels), nn.Sigmoid())
+        if gating == "all":
+            # species gate: logits from the species alone (a bias only
+            # when the stream has no species input)
+            self.species_gate = (nn.Linear(sp_hidden, num_channels)
+                                 if sp_dim > 0 else None)
+            self.gate_bias = nn.Parameter(torch.zeros(num_channels))
 
-    def forward(self, import_vec, export_vec, src_vec, sp_emb=None):
-        """Return the trade latent vector per pair."""
+    def species_weights(self, sp_emb=None, prior=None, batch=None):
+        """Species gate per channel, shape (b, C); None for "product".
+
+        Parameters
+        ----------
+        sp_emb : torch.Tensor, shape (b, sp_dim), optional
+        prior : torch.Tensor, shape (b, C), optional
+            Pathway prior in (0, 1]; 1 = no damping.
+        batch : int, optional
+            Batch size, needed when neither input is given.
+        """
+        if self.gating != "all":
+            return None
+        logit = self.gate_bias
+        if self.species_gate is not None and sp_emb is not None:
+            logit = logit + self.species_gate(self.species_context(sp_emb))
+        if prior is not None:
+            logit = logit + torch.log(prior.clamp(min=1e-4))
+        if logit.dim() == 1:
+            logit = logit.expand(batch, -1)
+        return torch.sigmoid(logit)
+
+    def forward(self, import_vec, export_vec, src_vec, sp_emb=None,
+                prior=None):
+        """Return the trade latent vector per pair.
+
+        ``prior`` (b, C) is only used with ``gating="all"``.
+        """
+        gate = self.species_weights(sp_emb, prior, len(import_vec))
+        if gate is not None:
+            import_vec, export_vec = import_vec * gate, export_vec * gate
+            if self.src_dim > 0:
+                src_vec = src_vec * gate.repeat(
+                    1, self.src_dim // self.num_channels)
         attn_in = [import_vec, export_vec]
         if self.sp_dim > 0:
             attn_in.append(self.species_context(sp_emb))
@@ -518,9 +865,14 @@ class InvasionRiskModel(nn.Module):
     n_context, n_biotic, n_channels, src_dim, trade_latent_dim,
     topo_dropout, climate_gate ("none", "soft" or "learned"),
     gate_floor; optional: n_co_graph (size of the location-graph leaf,
-    0 = none) and trade_species_attention (channel weights of the trade
-    stream depend on the species embedding). Stored in the checkpoint to
-    rebuild the model.
+    0 = none), n_landcover (size of the land-cover leaf, 0 = none; it
+    joins the climate-niche stream, which then also describes the
+    habitat match), trade_species_attention (channel weights of the trade
+    stream depend on the species embedding), trade_gating ("product",
+    the default of older checkpoints, or "all": see
+    :class:`TradePathwayEncoder`) and pathway_prior (the ``trade_prior``
+    leaf enters the species gate). Stored in the checkpoint to rebuild
+    the model.
     """
 
     def __init__(self, dims):
@@ -530,16 +882,23 @@ class InvasionRiskModel(nn.Module):
         sp, nn_ = d["sp_dim"], d["n_niche"]
         self.topo_dropout = d.get("topo_dropout", 0.0)
         self.n_co_graph = int(d.get("n_co_graph", 0))
+        self.n_landcover = int(d.get("n_landcover", 0))
         self.trade_by_species = bool(d.get("trade_species_attention", False))
+        self.trade_gating = d.get("trade_gating", "product")
+        self.use_pathway_prior = bool(d.get("pathway_prior", False))
+        check(not self.use_pathway_prior or self.trade_gating == "all",
+              "pathway_prior needs trade_gating='all'")
         self.trade_encoder = TradePathwayEncoder(
             d["n_channels"], d["trade_latent_dim"], 32, d["src_dim"],
-            sp_dim=sp if self.trade_by_species else 0)
+            sp_dim=sp if self.trade_by_species else 0,
+            gating=self.trade_gating)
         self.topo_stream = nn.Sequential(
             nn.Linear(sp + d["co_latent_dim"] + self.n_co_graph, sp // 2),
             nn.GELU(),
             nn.Dropout(0.4), nn.Linear(sp // 2, sp // 4), nn.GELU())
         self.niche_stream = nn.Sequential(
-            nn.Linear(nn_ * 3 + d["n_koppen"], sp), nn.GELU(),
+            nn.Linear(nn_ * 3 + d["n_koppen"] + self.n_landcover, sp),
+            nn.GELU(),
             nn.Dropout(0.3), nn.Linear(sp, sp // 2), nn.GELU())
         self.suitability_stream = nn.Sequential(
             nn.Linear(nn_ * 2, nn_ * 4), nn.GELU(),
@@ -612,14 +971,17 @@ class InvasionRiskModel(nn.Module):
             keep = (torch.rand(topo.shape[0], 1, device=topo.device)
                     > self.topo_dropout).float()
             topo = topo * keep
-        niche = self.niche_stream(torch.cat(
-            [x["niche_mean"], x["target_climate"], z.abs(), x["koppen"]],
-            dim=-1))
+        niche_in = [x["niche_mean"], x["target_climate"], z.abs(),
+                    x["koppen"]]
+        if self.n_landcover:
+            niche_in.append(x["landcover"])
+        niche = self.niche_stream(torch.cat(niche_in, dim=-1))
         suit = self.suitability_stream(torch.cat(
             [x["niche_mean"], x["target_climate"]], dim=-1))
         trade = self.trade_proj(self.trade_encoder(
             x["trade_import"], x["trade_export"], x["trade_source"],
-            x["sp_emb"] if self.trade_by_species else None))
+            x["sp_emb"] if self.trade_by_species else None,
+            prior=x.get("trade_prior") if self.use_pathway_prior else None))
         bio = self.bio_proj(x["biotic"])
         ctx = self.context_proj(x["context"])
         prox = self.proximity_proj(x["proximity"])
@@ -641,6 +1003,10 @@ class PairFeatureBuilder:
     biotic_prior_strength, thin_prob, thin_keep_min. Optional (location
     graph): co_graph (N x k, neighbourhood profile of every location) and
     biota_sim (N x N, similarity of the native biota of two locations).
+    Optional (land cover, format 8): co_landcover (N x K land-area share
+    per land-cover class), co_landcover_available (N, bool) and
+    co_landcover_human (K, 1 for the human-modified classes cropland and
+    urban); with them ``build`` adds the ``landcover`` leaf.
 
     ``range_mat`` (S x N) marks each species' known range for this split.
     ``bio_neutral`` (S x 4) is the effort-neutral species part of the
@@ -743,6 +1109,35 @@ class PairFeatureBuilder:
         coverage = (tgt * seen).sum(dim=1) * has
         return torch.stack([overlap, coverage, has], dim=1)
 
+    def landcover(self, sp, co, loo=True, mask=None):
+        """[profile overlap, human-modified difference, data available],
+        (b, 3).
+
+        The land-cover profile of a species is the mean land-cover share
+        over its range locations (target left out, locations without
+        land-cover data left out), built like the Koppen-Geiger profile.
+
+        overlap     = sum over classes of min(range profile, target share)
+        human diff  = (cropland + urban share of the target)
+                      - (cropland + urban share of the range profile),
+                      in [-1, 1]: > 0 when the target is more
+                      human-modified than where the species is known
+        available   = 1 when both sides have land-cover data
+        Without data on either side all three are 0.
+        """
+        if mask is None:
+            mask = self.range_mask(sp, co, loo)
+        lc = self.s["co_landcover"]
+        avail = self.s["co_landcover_available"].float()
+        human = self.s["co_landcover_human"].float()
+        tgt = lc[co]
+        n_lc = mask @ avail
+        profile = (mask @ lc) / n_lc.clamp(min=1).unsqueeze(1)
+        has = ((n_lc > 0.5) & (avail[co] > 0.5)).float()
+        overlap = torch.minimum(profile, tgt).sum(dim=1) * has
+        human_diff = (tgt @ human - profile @ human) * has
+        return torch.stack([overlap, human_diff, has], dim=1)
+
     def proximity(self, sp, co, loo=True, mask=None):
         """[closeness of nearest range location, log #range locations
         within the radius (scaled), share of range in the same region,
@@ -841,6 +1236,10 @@ class PairFeatureBuilder:
             }
             if "co_graph" in self.s:
                 values["co_graph"] = self.s["co_graph"][c]
+            if "co_landcover" in self.s:
+                values["landcover"] = self.landcover(s, c, mask=mask)
+            if "sp_pathway_prior" in self.s:  # fixed, never explained
+                values["trade_prior"] = self.s["sp_pathway_prior"][s]
             for key, value in values.items():
                 parts[key].append(value)
         return {k: torch.cat(v) for k, v in parts.items()}
@@ -859,7 +1258,7 @@ class PairFeatureBuilder:
         nearest_idx = torch.where(torch.isinf(nearest_km),
                                   torch.full_like(nearest_idx, -1),
                                   nearest_idx)
-        return {
+        out = {
             "feat_mahalanobis_distance": mdist.squeeze(1),
             "feat_koppen_overlap": self.koppen(sp, co, mask=mask)[:, 0],
             "feat_nearest_range_km": nearest_km,
@@ -868,6 +1267,14 @@ class PairFeatureBuilder:
             "feat_biotic_opp_positive": self.raw_opportunity("pos", sp, co),
             "feat_biotic_opp_negative": self.raw_opportunity("neg", sp, co),
         }
+        if "co_landcover" in self.s:
+            lc = self.landcover(sp, co, mask=mask)
+            has = lc[:, 2] > 0.5
+            nan = torch.full_like(lc[:, 0], float("nan"))
+            out["feat_landcover_overlap"] = torch.where(has, lc[:, 0], nan)
+            out["feat_landcover_human_diff"] = torch.where(has, lc[:, 1],
+                                                           nan)
+        return out
 
 
 def with_embedding(x, sp, sp_emb):
@@ -1111,7 +1518,8 @@ def pretrain_on_links(encoder, x_dict, edge_index_dict, edge_weight_dict=None,
 # ======================================================================
 WINDOW_LABELS = {"full": "1995-2024", "recent": "2015-2024"}
 AGG_LABELS = {"mean": "mean", "max": "strongest"}
-SCAN_INFO_COLUMNS = ["gbif_id", "taxon_name", "group", "kingdom", "phylum",
+SCAN_INFO_COLUMNS = ["gbif_id", "taxon_name", "group", "pathway_profile",
+                     "kingdom", "phylum",
                      "class", "order", "family",
                      "n_alien_locations", "n_native_locations",
                      "data_support", "data_support_class",
@@ -1152,6 +1560,14 @@ def leaf_feature_table(meta):
                    ("Koppen-Geiger class coverage", "attr_koppen_coverage"),
                    ("Koppen-Geiger data available",
                     "attr_koppen_available")], "climate")
+    if meta.get("landcover"):
+        add("landcover", [
+            ("land-cover profile overlap (range vs target)",
+             "attr_landcover_overlap"),
+            ("target more human-modified than range (cropland + urban)",
+             "attr_landcover_human_diff"),
+            ("land-cover data available", "attr_landcover_available")],
+            "habitat")
     radius = int(meta.get("neighbour_radius_km", 1000))
     add("proximity", [
         ("closeness of nearest established range",
@@ -1246,6 +1662,8 @@ class Scanner:
                                 or meta.get("score_calibration")
                                 or IDENTITY_CALIBRATION)
         self._in_csr = None
+        # None: subgraph saliency not yet checked against the full graph
+        self._subgraph_ok = None
 
     # ------------------------------------------------------------ scoring
     def location_index(self, location):
@@ -1366,8 +1784,14 @@ class Scanner:
             model, base = m["model"], m["baseline"]
             model.eval()
             actual = with_embedding(leaves, sp, m["sp_emb"])
+            # leaves that are not explained (the pathway prior) stay at
+            # the pair's own value along the whole path and in the
+            # baseline, so they carry no contribution
+            fixed = {k: v for k, v in actual.items() if k not in names}
+            base = {**base, **fixed}
             path = {k: (base[k] + alphas * (actual[k] - base[k])
                         ).requires_grad_(True) for k in names}
+            path.update({k: v.expand(n_steps, -1) for k, v in fixed.items()})
             logits, _ = model(path, detach_gate=False)
             grads = torch.autograd.grad(logits.sum(),
                                         [path[k] for k in names],
@@ -1396,16 +1820,26 @@ class Scanner:
         return table, summary
 
     # ------------------------------------------------------- GNN saliency
-    def _in_neighbours(self, node_type, idx):
-        """[(src_type, src_idx, relation)] of edges ending in a node."""
+    def _edge_csr(self):
+        """Edges of every type sorted by destination node (built once).
+
+        Returns ``{edge type: (dst, src, edge position)}``, numpy arrays
+        sorted by ``dst``; ``edge position`` is the column of the edge in
+        ``self.edges[edge type]``.
+        """
         if self._in_csr is None:
             self._in_csr = {}
             for et, ei in self.edges.items():
                 dst = ei[1].cpu().numpy()
                 order = np.argsort(dst, kind="stable")
-                self._in_csr[et] = (dst[order], ei[0].cpu().numpy()[order])
+                self._in_csr[et] = (dst[order], ei[0].cpu().numpy()[order],
+                                    order)
+        return self._in_csr
+
+    def _in_neighbours(self, node_type, idx):
+        """[(src_type, src_idx, relation)] of edges ending in a node."""
         out = []
-        for (st, rel, dt), (dst, src) in self._in_csr.items():
+        for (st, rel, dt), (dst, src, _) in self._edge_csr().items():
             if dt != node_type:
                 continue
             lo, hi = np.searchsorted(dst, [idx, idx + 1])
@@ -1420,47 +1854,273 @@ class Scanner:
         name = self.meta["taxon_node_names"].get(gid)
         return f"{node_type} {name}" if name else f"{node_type} {gid}"
 
-    def gnn_saliency(self, location, sp_list, top_k=None):
+    @staticmethod
+    def _ranges(lo, hi):
+        """Concatenation of ``arange(lo[k], hi[k])`` over all k."""
+        lens = hi - lo
+        total = int(lens.sum())
+        if total == 0:
+            return np.empty(0, dtype=np.int64)
+        offsets = np.cumsum(lens) - lens
+        return np.repeat(lo - offsets, lens) + np.arange(total)
+
+    def _edges_into(self, nodes):
+        """Sorted-array positions of every edge that ends in ``nodes``.
+
+        ``nodes``: {node type: sorted unique graph rows}. Returns
+        {edge type: positions into the arrays of :meth:`_edge_csr`}, with
+        an entry (possibly empty) for every edge type.
+        """
+        out = {}
+        for et, (dst, _, _) in self._edge_csr().items():
+            targets = nodes.get(et[2])
+            if targets is None or not len(targets):
+                out[et] = np.empty(0, dtype=np.int64)
+                continue
+            out[et] = self._ranges(np.searchsorted(dst, targets, "left"),
+                                   np.searchsorted(dst, targets, "right"))
+        return out
+
+    def _subgraph(self, focal):
+        """The part of the graph that the embeddings of ``focal`` use.
+
+        The encoder has two message-passing layers, so the embedding of a
+        species depends only on (a) its own input, (b) the layer-1 states
+        of its in-neighbours, and (c) through those, the inputs of the
+        in-neighbours of its in-neighbours. The subgraph therefore holds
+
+        * the nodes N1 = focal species + their in-neighbours (all edge
+          types, taxonomy included), and their in-neighbours (N2), and
+        * **every** edge that ends in a node of N1.
+
+        Every node of N1 then receives exactly the messages it receives
+        in the full graph (attention softmax and means included), so its
+        layer-1 state is exact, and so is the layer-2 state of each focal
+        species. Nodes of N2 outside N1 get wrong layer-1 states, but
+        these only reach nodes that are not focal. Every edge type is
+        kept (empty if need be), because the encoder averages over all
+        edge types that end in a node type, with or without edges at
+        that node; every node type keeps at least one node.
+
+        Returns
+        -------
+        (dict, dict, dict)
+            ``nodes`` {type: sorted graph rows}, ``edges`` {edge type:
+            LongTensor (2, E) in subgraph rows} and ``edge_pos`` {edge
+            type: columns of these edges in ``self.edges``}.
+        """
+        csr = self._edge_csr()
+        types = list(self.x_dict)
+        focal = np.unique(np.asarray(focal, dtype=np.int64))
+        hop1 = {t: [] for t in types}
+        hop1["species"].append(focal)
+        for et, sel in self._edges_into({"species": focal}).items():
+            hop1[et[0]].append(csr[et][1][sel])
+        n1 = {t: (np.unique(np.concatenate(v)) if v
+                  else np.empty(0, dtype=np.int64))
+              for t, v in hop1.items()}
+        selected = self._edges_into(n1)
+        hop2 = {t: [n1[t]] for t in types}
+        for et, sel in selected.items():
+            hop2[et[0]].append(csr[et][1][sel])
+        nodes = {}
+        for t in types:
+            ids = np.unique(np.concatenate(hop2[t])).astype(np.int64)
+            # a node type without nodes is padded with one unconnected
+            # node: it changes no other node and keeps every layer working
+            nodes[t] = ids if len(ids) else np.zeros(1, dtype=np.int64)
+        edges, edge_pos = {}, {}
+        for et, sel in selected.items():
+            st, _, dt = et
+            dst, src, pos = csr[et]
+            local = np.stack([np.searchsorted(nodes[st], src[sel]),
+                              np.searchsorted(nodes[dt], dst[sel])])
+            edges[et] = torch.as_tensor(local, dtype=torch.long,
+                                        device=self.device)
+            edge_pos[et] = pos[sel]
+        return nodes, edges, edge_pos
+
+    def _subgraph_weights(self, encoder, edge_pos):
+        """Edge weights of the subgraph edges, as the encoder would use.
+
+        A weight vector that does not match its edge type in the full
+        graph is ignored by the encoder (weight 1), so it is left out
+        here too.
+        """
+        out = {}
+        for et, pos in edge_pos.items():
+            w = (encoder.edge_weight or {}).get(et)
+            if w is not None and len(w) == self.edges[et].shape[1]:
+                out[et] = w[torch.as_tensor(pos, dtype=torch.long,
+                                            device=w.device)]
+        return out
+
+    def _subgraph_inputs(self, nodes):
+        """(node features, node rows as tensors) of a subgraph."""
+        ids = {t: torch.as_tensor(v, dtype=torch.long, device=self.device)
+               for t, v in nodes.items()}
+        return {t: self.x_dict[t][ids[t]] for t in nodes}, ids
+
+    @torch.no_grad()
+    def check_saliency_subgraph(self, sp_list):
+        """Largest difference between subgraph and full-graph embeddings.
+
+        Runs every member's encoder once on the full graph and once on
+        the subgraph of ``sp_list`` (see :meth:`_subgraph`) and compares
+        the embeddings of these species. Should be at the level of
+        float rounding (about 1e-6).
+
+        Returns
+        -------
+        float
+            Largest absolute difference over members, species and
+            embedding dimensions.
+        """
+        sp = torch.as_tensor(list(sp_list), dtype=torch.long,
+                             device=self.device)
+        nodes, edges, edge_pos = self._subgraph(sp_list)
+        x_sub, ids = self._subgraph_inputs(nodes)
+        local = torch.as_tensor(
+            np.searchsorted(nodes["species"], np.asarray(sp_list)),
+            dtype=torch.long, device=self.device)
+        worst = 0.0
+        no_edges = {et: e[:, :0] for et, e in edges.items()}
+        for m in self.members:
+            enc = m["encoder"]
+            full = enc(self.x_dict, self.edges)["species"][sp]
+            sub = enc(x_sub, edges, self._subgraph_weights(enc, edge_pos),
+                      node_ids=ids)["species"][local]
+            worst = max(worst, float((full - sub).abs().max()))
+            # small subgraphs often have edge types without edges: make
+            # sure the graph layers accept that (raises if not)
+            enc(x_sub, no_edges, {}, node_ids=ids)
+        return worst
+
+    def gnn_saliency(self, location, sp_list, top_k=None, chunk=None,
+                     progress=True, subgraph=True, subgraph_tol=1e-4):
         """Node saliency maps for several focal species of one location.
 
         Gradient x input through each member's GNN, averaged over the
-        members. Returns (nodes DataFrame, edges DataFrame). ``top_k``
-        defaults to the scanner's ``saliency_top_k``.
+        members. Returns (nodes DataFrame, edges DataFrame).
+
+        By default each map is computed on the subgraph that the focal
+        species' embedding depends on (:meth:`_subgraph`) instead of the
+        whole graph: the result is the same, at a fraction of the cost.
+        Before the first use the subgraph embeddings are compared once
+        with the full-graph ones (:meth:`check_saliency_subgraph`); if
+        they differ by more than ``subgraph_tol`` or the check fails,
+        the full graph is used, with a warning.
+
+        Parameters
+        ----------
+        location : str
+            SInAS location name.
+        sp_list : list of int
+            Species rows of the focal species.
+        top_k : int, optional
+            Graph nodes kept per map (default: the scanner's
+            ``saliency_top_k``).
+        chunk : int, optional
+            Focal species per forward pass. Default: 1 on subgraphs
+            (each species gets its own, smallest subgraph), 5 on the full
+            graph (one forward pass over the whole graph is shared).
+        progress : bool
+            Show a progress bar with one step per finished species (a
+            species is finished when every ensemble member has been
+            through it). The ETA uses the average rate since the start.
+        subgraph : bool
+            False: always use the full graph (the old, slow way).
+        subgraph_tol : float
+            Largest accepted difference in the check.
         """
         top_k = top_k or self.saliency_top_k
         if self.x_dict is None or any(m.get("encoder") is None
                                       for m in self.members):
             raise RuntimeError("This scanner has no GNN (graph not saved).")
         c = self.location_index(location)
-        leaves = {k: v.detach().clone().requires_grad_(True)
-                  for k, v in self.x_dict.items()}
-        types = list(leaves)
-        sp = torch.as_tensor(sp_list, device=self.device)
-        co = torch.full_like(sp, c)
-        pair_leaves = self.builder.build(sp, co, neutral=True)
-        acc = [dict() for _ in sp_list]  # per focal: (type, idx) -> sums
-        for m in self.members:
-            emb = m["encoder"](leaves, self.edges)["species"]
-            logits, _ = m["model"](with_embedding(pair_leaves, sp, emb))
-            for j in range(len(sp_list)):
-                grads = torch.autograd.grad(
-                    logits[j], [leaves[t] for t in types],
-                    retain_graph=True, allow_unused=True)
-                for t, g in zip(types, grads):
-                    if g is None:
-                        continue
-                    l2 = g.norm(dim=1)
-                    contrib = (g * leaves[t]).sum(dim=1)
-                    nz = (l2 > 0).nonzero(as_tuple=True)[0]
-                    for i, cv, lv in zip(nz.tolist(), contrib[nz].tolist(),
-                                         l2[nz].tolist()):
-                        entry = acc[j].setdefault((t, i), [0.0, 0.0])
-                        entry[0] += cv
-                        entry[1] += lv
-            del emb, logits
+        types = list(self.x_dict)
+        focal_all = [int(s) for s in sp_list]
         n_mem = len(self.members)
+        if subgraph and self._subgraph_ok is None and focal_all:
+            try:
+                diff = self.check_saliency_subgraph(focal_all[:5])
+                self._subgraph_ok = diff <= subgraph_tol
+                if self._subgraph_ok:
+                    print(f"   GNN saliency on subgraphs: embeddings match "
+                          f"the full graph (largest difference {diff:.1e})")
+                else:
+                    warnings.warn(
+                        f"Subgraph embeddings differ from the full graph "
+                        f"by {diff:.1e} (> {subgraph_tol:.0e}); the "
+                        "saliency maps use the full graph (slow).")
+            except Exception as err:  # e.g. an older torch_geometric
+                self._subgraph_ok = False
+                warnings.warn(f"Subgraph saliency failed ({err!r}); the "
+                              "saliency maps use the full graph (slow).")
+        use_sub = bool(subgraph and self._subgraph_ok)
+        chunk = max(int(chunk or (1 if use_sub else 5)), 1)
+        full_leaves = (None if use_sub else
+                       {k: v.detach().clone().requires_grad_(True)
+                        for k, v in self.x_dict.items()})
+        acc = [dict() for _ in focal_all]  # per focal: (type, idx) -> sums
+        bar = tqdm(total=len(focal_all), desc=f"GNN saliency {location}",
+                   unit="species", leave=False, smoothing=0,
+                   disable=not progress)
+        for start in range(0, len(focal_all), chunk):
+            part = focal_all[start:start + chunk]
+            sp = torch.as_tensor(part, device=self.device)
+            co = torch.full_like(sp, c)
+            pair_leaves = self.builder.build(sp, co, neutral=True)
+            if use_sub:
+                nodes, sub_edges, edge_pos = self._subgraph(part)
+                x_sub, ids = self._subgraph_inputs(nodes)
+                leaves = {t: v.detach().clone().requires_grad_(True)
+                          for t, v in x_sub.items()}
+                local = torch.as_tensor(
+                    np.searchsorted(nodes["species"], np.asarray(part)),
+                    dtype=torch.long, device=self.device)
+            else:
+                nodes, leaves, local = None, full_leaves, sp
+            size = (f"subgraph {len(nodes['species']):,} species"
+                    if use_sub else "full graph")
+            for m_i, m in enumerate(self.members):
+                bar.set_postfix_str((f"model {m_i + 1}/{n_mem} | "
+                                     if n_mem > 1 else "") + size,
+                                    refresh=False)
+                enc = m["encoder"]
+                if use_sub:
+                    emb = enc(leaves, sub_edges,
+                              self._subgraph_weights(enc, edge_pos),
+                              node_ids=ids)["species"]
+                else:
+                    emb = enc(leaves, self.edges)["species"]
+                logits, _ = m["model"](with_embedding(pair_leaves, local,
+                                                      emb))
+                for j in range(len(part)):
+                    # keep the graph until the last focal of the chunk
+                    grads = torch.autograd.grad(
+                        logits[j], [leaves[t] for t in types],
+                        retain_graph=j < len(part) - 1, allow_unused=True)
+                    for t, g in zip(types, grads):
+                        if g is None:
+                            continue
+                        l2 = g.norm(dim=1)
+                        contrib = (g * leaves[t]).sum(dim=1)
+                        nz = (l2 > 0).nonzero(as_tuple=True)[0]
+                        rows = (nz.tolist() if nodes is None else
+                                nodes[t][nz.cpu().numpy()].tolist())
+                        for i, cv, lv in zip(rows, contrib[nz].tolist(),
+                                             l2[nz].tolist()):
+                            entry = acc[start + j].setdefault((t, int(i)),
+                                                              [0.0, 0.0])
+                            entry[0] += cv
+                            entry[1] += lv
+                    if m_i == n_mem - 1:  # species done in every member
+                        bar.update(1)
+                del emb, logits
+        bar.close()
         node_rows, edge_rows = [], []
-        for j, focal in enumerate(sp.tolist()):
+        for j, focal in enumerate(focal_all):
             cands = [(t, i, v[0] / n_mem, v[1] / n_mem)
                      for (t, i), v in acc[j].items()]
             paths = self._paths(focal)
@@ -1559,6 +2219,17 @@ class Scanner:
             ranked = verify_absent_in_gbif(ranked.head(top_n * 5), self.info,
                                            gbif_code, top_n,
                                            self.gbif_sleep_s)
+            gone = ranked.attrs.get("removed")
+            if gone is not None and len(gone):
+                # listed with the other removed candidates, so the viewer
+                # and checks_dropped_<loc>.csv show them
+                gone = gone.assign(
+                    target_country=location,
+                    reason=np.where(gone["gbif_count_by_key"] > 0,
+                                    f"GBIF records in {gbif_code}",
+                                    f"GBIF records in {gbif_code} (found "
+                                    "by name, not by the model's key)"))
+                dropped = pd.concat([dropped, gone], ignore_index=True)
         check(len(ranked) > 0, f"No candidates left for {location} after "
                                "the checks.")
         ranked = ranked.head(top_n).reset_index(drop=True)
@@ -1601,9 +2272,10 @@ class Scanner:
         if checks is not None:
             scan["feat_nearest_range_status"] = checks.record_status(
                 ranked["sp_idx"].to_numpy(), nearest_idx)
-        if "gbif_occurrence_count" in ranked.columns:
-            scan["gbif_occurrence_count"] = (
-                ranked["gbif_occurrence_count"].values)
+        for col in ("gbif_occurrence_count", "gbif_count_by_key",
+                    "gbif_count_by_name", "gbif_check_failed"):
+            if col in ranked.columns:
+                scan[col] = ranked[col].values
         for col in check_cols:
             scan[col] = ranked[col].values
         # already in ranking order (by score_logit); no re-sorting
@@ -1655,10 +2327,7 @@ class Scanner:
         focal = (scan["sp_idx"].head(saliency_n).astype(int).tolist()
                  if has_gnn else [])
         if focal:
-            parts = [self.gnn_saliency(location, focal[i:i + 5])
-                     for i in range(0, len(focal), 5)]
-            nodes = pd.concat([p[0] for p in parts], ignore_index=True)
-            edges = pd.concat([p[1] for p in parts], ignore_index=True)
+            nodes, edges = self.gnn_saliency(location, focal)
         scan["has_saliency_map"] = scan.index < len(focal)
         return {"scan": scan.drop(columns="sp_idx"),
                 "contributions": contributions,
@@ -1666,34 +2335,91 @@ class Scanner:
                 "checks_dropped": dropped}
 
 
-def verify_absent_in_gbif(ranked, info, gbif_code, top_n, sleep_s=0.2):
-    """Keep the first ``top_n`` candidates with zero live GBIF records.
+def _gbif_count(search, country, **query):
+    """Occurrence count for one query; -1 when the request fails."""
+    try:
+        return int(search(country=country, limit=0, **query).get("count",
+                                                                   0))
+    except Exception:  # network error or API change: flagged, not fatal
+        return -1
 
-    One GBIF occurrence-count request per candidate (needs ``pygbif`` and
-    internet). A failed lookup keeps the row with a count of -1.
+
+def verify_absent_in_gbif(ranked, info, gbif_code, top_n, sleep_s=0.2,
+                          by_name=True, search=None):
+    """Keep the first ``top_n`` candidates with no live GBIF records.
+
+    Two lookups per candidate in the country ``gbif_code`` (needs
+    ``pygbif`` and internet):
+
+    * ``taxonKey`` = the model's species key. GBIF includes the
+      synonyms and subspecies of that key.
+    * ``scientificName`` = the accepted name (``by_name``). GBIF matches
+      the name against its *current* taxonomy, so records filed under a
+      key that has changed since notebook 03 matched the name are found
+      too.
+
+    A candidate is dropped when either lookup finds a record. A failed
+    lookup (count -1) keeps the row; ``gbif_check_failed`` marks it.
+
+    Parameters
+    ----------
+    ranked : pandas.DataFrame
+        Ranked candidates with ``sp_idx``.
+    info : pandas.DataFrame
+        Species table (``gbif_id``, ``taxon_name``).
+    gbif_code : str
+        ISO-2 country code.
+    top_n : int
+        Stop once this many candidates are kept.
+    sleep_s : float
+        Pause between candidates (GBIF rate limits).
+    by_name : bool
+        Also look the name up.
+    search : callable, optional
+        Stand-in for ``pygbif.occurrences.search`` (tests).
+
+    Returns
+    -------
+    pandas.DataFrame
+        The kept rows with ``gbif_occurrence_count`` (the larger of the
+        two counts), ``gbif_count_by_key``, ``gbif_count_by_name`` and
+        ``gbif_check_failed``. ``.attrs["removed"]`` lists the dropped
+        candidates with both counts.
     """
-    from pygbif import occurrences  # optional dependency
-
-    kept, present, errors = [], 0, 0
+    if search is None:
+        from pygbif import occurrences  # optional dependency
+        search = occurrences.search
+    kept, removed, errors = [], [], 0
     for row in tqdm(ranked.itertuples(index=False), total=len(ranked),
                     desc=f"GBIF {gbif_code}", leave=False):
         if len(kept) >= top_n:
             break
-        gid = int(info.at[int(row.sp_idx), "gbif_id"])
-        try:
-            count = occurrences.search(taxonKey=gid, country=gbif_code,
-                                       limit=0).get("count", 0)
-        except Exception:  # network error: keep the row, flag it
-            count, errors = -1, errors + 1
-        if count > 0:
-            present += 1
+        sp = int(row.sp_idx)
+        gid = int(info.at[sp, "gbif_id"])
+        by_key = _gbif_count(search, gbif_code, taxonKey=gid)
+        name = info.at[sp, "taxon_name"]
+        by_nm = (_gbif_count(search, gbif_code, scientificName=name)
+                 if by_name and isinstance(name, str) and by_key <= 0
+                 else 0)
+        failed = by_key < 0 or by_nm < 0
+        errors += failed
+        counts = {"gbif_count_by_key": by_key, "gbif_count_by_name": by_nm,
+                  "gbif_occurrence_count": max(by_key, by_nm),
+                  "gbif_check_failed": failed}
+        if max(by_key, by_nm) > 0:
+            removed.append({"gbif_id": gid, "taxon_name": name, **counts})
         else:
-            kept.append({**row._asdict(), "gbif_occurrence_count": count})
+            kept.append({**row._asdict(), **counts})
         time.sleep(sleep_s)
+    n_name_only = sum(r["gbif_count_by_key"] <= 0 for r in removed)
     print(f"   GBIF {gbif_code}: kept {len(kept)}, already present "
-          f"{present}, errors {errors}")
-    return pd.DataFrame(kept, columns=list(ranked.columns)
-                        + ["gbif_occurrence_count"])
+          f"{len(removed)} ({n_name_only} found by name only), failed "
+          f"lookups {errors}")
+    out = pd.DataFrame(kept, columns=list(ranked.columns)
+                       + ["gbif_count_by_key", "gbif_count_by_name",
+                          "gbif_occurrence_count", "gbif_check_failed"])
+    out.attrs["removed"] = pd.DataFrame(removed)
+    return out
 
 
 def plot_saliency_map(nodes, edges, gbif_id, ax=None):

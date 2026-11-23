@@ -261,6 +261,7 @@ td.drv{font-size:13px;color:var(--mute);max-width:220px}
 <li><b>GloBI</b> interactions between species, and with genera, families, orders and classes, grouped into resource, enemy, mutualism and competition links.</li>
 <li><b>GBIF</b> occurrences: where each species is recorded, and the taxonomy (species up to kingdom) that links species in the graph.</li>
 <li><b>Location features</b>: WorldClim climate including within-location extremes, Köppen–Geiger climate classes, geography, GDP, population density, colonial history and native species richness.</li>
+<li><b>Land cover</b> in 2015: the share of each location's land area in 11 classes (forest types, shrubland, grassland, barren, cropland, urban, snow and ice), from the global 1-km map of Chen et al. (2022, <i>Scientific Data</i> 9: 125) as reclassified by the OneSTOP project.</li>
 <li><b>BACI trade</b> (CEPII, HS 1992, 1995–2024), in 11 pathway channels such as plants for planting, live animals, wood packaging and used tyres, for the full period and for 2015–2024.</li>
 </ul>
 
@@ -268,12 +269,13 @@ td.drv{font-size:13px;color:var(--mute);max-width:220px}
 <p>Seven streams are combined by one classifier:</p>
 <ul>
 <li><b>Relational</b>: a two-layer graph neural network learns an embedding per species from the interaction and taxonomy graph. It is matched against a compressed profile of all location features.</li>
-<li><b>Climate niche</b> and <b>per-axis suitability</b> (two streams, one block in the charts): the species' realised climate niche (all locations where it is known to occur, native and alien, from SInAS and GBIF) compared with the target, as a whole, axis by axis, and as Köppen–Geiger class overlap.</li>
+<li><b>Climate niche</b> and <b>per-axis suitability</b> (two streams, one block in the charts): the species' realised climate niche (all locations where it is known to occur, native and alien, from SInAS and GBIF) compared with the target, as a whole, axis by axis, and as Köppen–Geiger class overlap. The same stream compares <b>habitat</b>: the land-cover mix of the species' known locations with that of the target, and whether the target has more or less cropland and towns than where the species is known.</li>
 <li><b>Trade</b>: imports of the target, trade flowing into it from the species' known range, and how strong an exporter that range is.</li>
 <li><b>Biotic</b>: the share of the species' helpful partners (food, hosts, mutualists) and harmful partners (predators, parasites, competitors) already present.</li>
-<li><b>Location</b>: properties of the target itself, such as island status, wealth and native richness.</li>
+<li><b>Location</b>: properties of the target itself, such as island status, wealth, native richness and its land-cover shares.</li>
 <li><b>Spread</b>: how close the species' nearest known population is, and how many known locations lie within 1 000 km.</li>
 </ul>
+<p>Land cover is one modelled year (2015) for whole locations: a species known from a large, varied country gets that country's whole land-cover mix as its habitat profile, so read the habitat block as coarse.</p>
 <p>The scored location is always left out of the species' own range, so the model learns to predict new records, not to recognise existing ones. Species already recorded in the location are never listed. Whether a climate gate scaled other streams by the climate match is a training setting; the model card above names it.</p>
 
 <h2>Native-range and GRIIS checks</h2>
@@ -281,7 +283,7 @@ td.drv{font-size:13px;color:var(--mute);max-width:220px}
 <p>Some findings are kept and <b>flagged</b> next to the species name instead: a species native elsewhere in the same country (for example on the mainland when an island group is scanned), and a GRIIS-listed species for a location that shares its country code with other locations, because GRIIS cannot say which of them is meant. Use the "Checklist flags" filter to show or hide them.</p>
 
 <h2>Feature contributions</h2>
-<p>The detail panel uses Integrated Gradients on the model's pre-sigmoid score. The baseline is an average candidate pair. Contributions add up to the difference between the species' score and the baseline score. Red bars raise the risk; blue bars lower it. They are grouped in six blocks: climate, trade, biotic, relational, spread and location. Contributions show what drives this model's score; they do not prove a cause.</p>
+<p>The detail panel uses Integrated Gradients on the model's pre-sigmoid score. The baseline is an average candidate pair. Contributions add up to the difference between the species' score and the baseline score. Red bars raise the risk; blue bars lower it. They are grouped in seven blocks: climate, habitat, trade, biotic, relational, spread and location. Models trained before land cover was added have no habitat block; their lists still load. Contributions show what drives this model's score; they do not prove a cause.</p>
 
 <h2>GNN saliency map</h2>
 <p>The relational block is one number for the whole species embedding. The saliency map breaks it down over the graph: for each node within two steps of the species (its genus, interaction partners, and their neighbours), it shows how strongly the score depends on that node (gradient × input). The species sits in the centre, direct neighbours on the inner ring and neighbours of neighbours on the outer ring. Red nodes raise the score, blue nodes lower it, and node size shows the size of the effect. Hover a node, or read the list below the map, for the path that links it to the species.</p>
@@ -351,7 +353,7 @@ function eBadge(r){return catBadge(r.ei,r.esrc,"EICAT · "+SRCN[r.esrc]+(r.esrc=
 function sBadge(r){return r.si==="NE"?'<span class="muted">–</span>':catBadge(r.si,r.ssrc,"SEICAT · "+SRCN[r.ssrc])}
 function flagChips(r){return r.flags.map(function(f){var d=FLAGS[f]||[f.replace(/_/g," "),""];
   return'<span class="fl" title="'+esc(d[1])+'">'+esc(d[0]+(f==="griis_listed"&&r.raw.griis_scope==="country"?" (country level)":""))+"</span>"}).join("")}
-var BLOCKS={climate:"Climate",trade:"Trade",biotic:"Biotic",relational:"Relational",spread:"Spread",location:"Location"};
+var BLOCKS={climate:"Climate",habitat:"Habitat",trade:"Trade",biotic:"Biotic",relational:"Relational",spread:"Spread",location:"Location"};
 var EDEF=[["MC","Minimal concern","No known negative effect on native species at the places where it has been recorded."],
 ["MN","Minor","Lowers the fitness of individual native animals or plants, but does not reduce native population sizes."],
 ["MO","Moderate","Reduces the population size of at least one native species, but causes no local extinction and no change in community makeup."],
@@ -415,11 +417,17 @@ function locFromName(fn){var m=fn.replace(/\.csv$/i,"").replace(/^(scan|contribu
 function emptyStore(){return{scan:{},contrib:{},salN:{},salE:{},chkSum:{},chkDrop:{},pending:{},imp:null,card:null,files:[],example:false}}
 var S=emptyStore();
 function key(loc,id){return loc+"|"+id}
-var FISH=["Actinopterygii","Chondrichthyes","Elasmobranchii","Cephalaspidomorphi","Myxini","Sarcopterygii","Petromyzonti"],
-HERP=["Amphibia","Reptilia","Squamata","Testudines","Crocodylia"];
-function groupOf(o){if(o.group!=null&&GKEY[o.group]!=null)return GKEY[o.group];
-  var k=o.kingdom,c=o["class"];if(!k)return GKEY.other;
+/* Same rule as frontend_group() in horizon_core.py. The GBIF Backbone gives
+   ray-finned fishes no class, so a chordate without a class is a fish. */
+var FISH=["Actinopterygii","Chondrichthyes","Elasmobranchii","Holocephali","Cephalaspidomorphi","Petromyzonti","Myxini","Sarcopterygii","Dipneusti","Coelacanthi","Teleostei","Chondrostei","Holostei","Cladistii"],
+HERP=["Amphibia","Reptilia","Squamata","Testudines","Crocodylia","Sphenodontia"];
+/* With kingdom and phylum in the file the group is derived here, so scan
+   files written before the fish fix (group "invertebrate" for fishes)
+   are shown correctly too; otherwise the file's group column is used. */
+function groupOf(o){var k=o.kingdom,p=o.phylum,c=o["class"];
+  if(!k||p==null){if(o.group!=null&&GKEY[o.group]!=null)return GKEY[o.group];if(!k)return GKEY.other}
   if(k==="Plantae")return GKEY.plant;if(k!=="Animalia")return GKEY.fungi;
+  if(c==null||c==="")return p==="Chordata"?GKEY.fish:GKEY.invertebrate;
   if(FISH.indexOf(c)>=0)return GKEY.fish;if(HERP.indexOf(c)>=0)return GKEY.herp;
   if(c==="Aves")return GKEY.bird;if(c==="Mammalia")return GKEY.mammal;return GKEY.invertebrate}
 /* Source of a category. List files written before notebook 07 took over
@@ -440,7 +448,7 @@ function setImpact(r){var legacy=!S.imp,m=legacy?r.raw:(S.imp[r.id]||{});
 function relink(){Object.keys(S.scan).forEach(function(l){S.scan[l].forEach(setImpact)})}
 function ingestImpacts(rows){S.imp=S.imp||{};var n=0;
   rows.forEach(function(o){if(o.gbif_id==null)return;S.imp[o.gbif_id]=o;n++});relink();return n}
-var ATTR_BLOCK=[["attr_climate_","climate"],["attr_koppen","climate"],["attr_trade_","trade"],["attr_biotic_","biotic"],["attr_relational_","relational"],["attr_proximity","spread"],["attr_context_","location"]];
+var ATTR_BLOCK=[["attr_climate_","climate"],["attr_koppen","climate"],["attr_landcover","habitat"],["attr_trade_","trade"],["attr_biotic_","biotic"],["attr_relational_","relational"],["attr_proximity","spread"],["attr_context_","location"]];
 function ingestScan(rows,header,fallback){var touched={};
   var attrCols=header.filter(function(h){return/^attr_/.test(h)});
   rows.forEach(function(o){var loc=o.target_country!=null?String(o.target_country):fallback;if(o.gbif_id==null)return;
@@ -566,6 +574,8 @@ var CH=["plants for planting","cut flowers foliage","live terrestrial animals","
 function exampleFeatures(){var F=[];
   NICHE.forEach(function(v){F.push(["climate","target: "+v,.5]);F.push(["climate","species niche (mean): "+v,.45]);F.push(["climate","species niche (spread): "+v,.2])});
   F.push(["climate","Koppen-Geiger profile overlap",.6],["climate","Koppen-Geiger class coverage",.4]);
+  F.push(["habitat","land-cover profile overlap (range vs target)",.4],["habitat","target more human-modified than range (cropland + urban)",.3]);
+  ["cropland","urban","grassland","broadleaf deciduous forest"].forEach(function(c){F.push(["location","land cover: "+c,.15])});
   F.push(["spread","closeness of nearest established range",.7],["spread","range locations within 1000 km",.5],["spread","share of range in the same region",.3]);
   ["abs latitude","polygon area sqkm","island","gdp capita mean","pop dens mean","native richness vascular plants"].forEach(function(c){F.push(["location",c,.25])});
   ["1995-2024","2015-2024"].forEach(function(w){CH.forEach(function(c){F.push(["trade","import: "+c+" ("+w+")",.12]);F.push(["trade","routed from range: "+c+" ("+w+")",.18])})});
@@ -583,7 +593,7 @@ function loadExample(){
         probability:p,uncertainty:e,uncertainty_se:e/Math.sqrt(30),n_alien_locations:1+Math.floor(R()*40),
         feat_mahalanobis_distance:Math.abs(gauss(R))*2+.3,feat_koppen_overlap:R(),feat_nearest_range_km:R()<.08?Infinity:Math.round(R()*R()*6000),
         feat_n_range_locations:1+Math.floor(R()*60),feat_biotic_opp_positive:R(),feat_biotic_opp_negative:R()*.6});
-      var o=rows[rows.length-1];o.feat_n_range_locations=Math.max(o.feat_n_range_locations,o.n_alien_locations);var nr=o.feat_n_range_locations,np=R()<.35?0:Math.floor(Math.exp(R()*4.5)),nat=R()>.3,sat=Math.log(21);
+      var o=rows[rows.length-1];o.feat_landcover_overlap=.3+.6*R();o.feat_landcover_human_diff=(R()-.5)*.5;o.feat_n_range_locations=Math.max(o.feat_n_range_locations,o.n_alien_locations);var nr=o.feat_n_range_locations,np=R()<.35?0:Math.floor(Math.exp(R()*4.5)),nat=R()>.3,sat=Math.log(21);
       o.n_range_locations=nr;o.n_partners=np;o.n_pos_partners=Math.round(np*.6);o.n_neg_partners=np-o.n_pos_partners;o.native_range_known=nat;
       o.data_support=+((Math.min(1,Math.log(1+nr)/sat)+Math.min(1,Math.log(1+np)/sat)+(nat?1:0))/3).toFixed(3);
       o.data_support_class=SUP[o.data_support<.4?0:o.data_support<.7?1:2];o.gbif_fetch_failed=R()<.02;
@@ -765,10 +775,14 @@ addEventListener("resize",draw);matchMedia("(prefers-color-scheme:dark)").addEve
 /* --------------------------------------------------------------- drawer */
 var D={r:null,block:"all",all:false};
 function closeD(){$("#drawer").classList.remove("open")}
+/* signed difference of two shares, in percentage points */
+function fmtPp(v){v=+v;return(v>0?"+":v<0?"−":"±")+Math.abs(v*100).toFixed(1)+" pp"}
 function fmtKm(v){return v==null?"–":v===Infinity?"none known":Math.round(v).toLocaleString("en")+" km"}
 function factsHTML(r){var o=r.raw,F=[
   ["Climate niche distance (z units, lower is closer)",o.feat_mahalanobis_distance!=null?(+o.feat_mahalanobis_distance).toFixed(2):null],
   ["Köppen–Geiger climate overlap",o.feat_koppen_overlap!=null?pc(o.feat_koppen_overlap):null],
+  ["Land-cover (habitat) overlap with its range",o.feat_landcover_overlap!=null?pc(o.feat_landcover_overlap):null],
+  ["Cropland + urban share, target minus range",o.feat_landcover_human_diff!=null?fmtPp(o.feat_landcover_human_diff):null],
   ["Nearest known population",o.feat_nearest_range_km!=null?fmtKm(o.feat_nearest_range_km):null],
   ["Locations in known range",o.feat_n_range_locations!=null?Math.round(o.feat_n_range_locations).toLocaleString("en"):null],
   ["Alien in (SInAS locations)",o.n_alien_locations!=null?Math.round(o.n_alien_locations).toLocaleString("en"):null],
