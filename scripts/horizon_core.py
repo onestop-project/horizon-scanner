@@ -2514,6 +2514,7 @@ def attach_eicat(info, path=None):
 CHECK_COLUMNS = ["check_flags", "check_native_target",
                  "check_native_same_country", "check_native_extra",
                  "check_native_nearby", "check_possible_regional_native",
+                 "check_native_region", "native_region_countries",
                  "native_nearest_km",
                  "native_nearest_location", "alien_nearest_km",
                  "alien_nearest_location",
@@ -2722,8 +2723,10 @@ class ChecklistChecks:
     ``native_same_country``     native in another SInAS location with the
                                 same ISO3 code (e.g. the mainland when an
                                 island group is scanned)
-    ``native_extra``            native in the location according to the
-                                optional extra checklist
+    ``native_extra``            in the location according to an extra
+                                checklist (your own native checklist,
+                                or PESI presence of any status from
+                                notebook 08)
     ``native_nearby``           native (SInAS) in another location whose
                                 centroid lies within ``nearby_km``: the
                                 species may arrive by natural spread, or
@@ -2734,6 +2737,11 @@ class ChecklistChecks:
                                 within ``nearby_km``: the pattern of a
                                 species that is native to the region
                                 but whose native range SInAS lacks
+    ``native_region``           native in at least ``region_min``
+                                countries of a region (e.g. the EU),
+                                for a target inside that region
+                                (SInAS native records and the PESI
+                                checklist of notebook 08, combined)
     ``griis_listed``            on the GRIIS checklist of the location's
                                 country: already introduced there
     ``griis_invasive``          GRIIS records evidence of impact there
@@ -2774,6 +2782,26 @@ class ChecklistChecks:
     not yet in SInAS for the neighbouring locations is flagged too, so
     read the flagged species before dropping them.
 
+    **Widespread natives of a region.** A species native in many
+    countries of a region is not an alien species for a horizon scan of
+    that region (EU Regulation 1143/2014 covers species introduced
+    outside their natural range), even where it has not been recorded in
+    the target yet. A species counts as native in a region country when
+    the checklist ``region_native`` says so (notebook 08 writes it from
+    PESI) **or**, with ``region_sinas_native`` (default), when SInAS has
+    a native record in a location of that country. The two sources are
+    combined per country (a union), so a species that PESI misses (name
+    not found, or a lumped taxon left out) is still counted from SInAS,
+    and SInAS gaps are filled by PESI. A SInAS native record is never
+    also an alien record in the same location (``native_pairs`` excludes
+    those), and notebook 08 already removes PESI native records where
+    SInAS lists the species as alien. A candidate of a target whose ISO3
+    code is in ``region_iso3`` gets ``native_region`` when it is native in
+    at least ``region_min`` of the region's countries
+    (``native_region_countries`` holds the count, for every target in
+    the region). ``region_action``: ``"drop"``, ``"flag"`` or ``"off"``
+    (default; nothing happens without ``region_iso3``).
+
     Parameters
     ----------
     info : pandas.DataFrame
@@ -2787,7 +2815,8 @@ class ChecklistChecks:
     griis : pandas.DataFrame, optional
         Output of :func:`load_griis`.
     extra_native : pandas.DataFrame, optional
-        Extra native checklist: ``gbif_id`` plus ``location`` (SInAS
+        Extra checklist of species already in a location (native, or
+        present in any status): ``gbif_id`` plus ``location`` (SInAS
         name) or ``iso3``.
     native_action, same_country_action, griis_action : str
         One of CHECK_ACTIONS.
@@ -2808,6 +2837,21 @@ class ChecklistChecks:
         The model's range matrix (> 0 where a species is known from a
         location, GBIF presences included). Usually left out: the
         scanner supplies it.
+    region_native : pandas.DataFrame, optional
+        Native records of a checklist (PESI, notebook 08) with ``gbif_id``
+        and ``iso3`` (one row per species and country is enough;
+        duplicates are fine).
+    region_sinas_native : bool
+        Also count the countries of the SInAS native records
+        (``native_pairs`` and ``location_iso3``). Default True.
+    region_iso3 : iterable of str, optional
+        ISO3 codes of the region's countries.
+    region_min : int
+        Number of region countries a species must be native in.
+    region_action : str
+        One of CHECK_ACTIONS, for ``native_region``.
+    region_label : str
+        Name of the region in the reasons and the report (e.g. "EU").
     """
 
     def __init__(self, info, location_names, location_iso3=None,
@@ -2815,16 +2859,21 @@ class ChecklistChecks:
                  native_action="drop", same_country_action="flag",
                  griis_action="drop", alien_pairs=None, dist_km=None,
                  nearby_km=None, nearby_action="flag",
-                 regional_native_action="flag", range_mat=None):
+                 regional_native_action="flag", range_mat=None,
+                 region_native=None, region_iso3=None, region_min=1,
+                 region_action="off", region_label="region",
+                 region_sinas_native=True):
         for action in (native_action, same_country_action, griis_action,
-                       nearby_action, regional_native_action):
+                       nearby_action, regional_native_action,
+                       region_action):
             check(action in CHECK_ACTIONS,
                   f"Check actions must be one of {CHECK_ACTIONS}.")
         self.actions = {"native": native_action,
                         "same_country": same_country_action,
                         "griis": griis_action,
                         "nearby": nearby_action,
-                        "regional_native": regional_native_action}
+                        "regional_native": regional_native_action,
+                        "region": region_action}
         self.names = list(location_names)
         self.n_loc = len(self.names)
         self.loc_index = {name: i for i, name in enumerate(self.names)}
@@ -2854,6 +2903,43 @@ class ChecklistChecks:
                 self.griis_invasive[code] = np.unique(
                     grp.loc[grp["griis_invasive"], "sp_idx"])
         self.has_griis = bool(self.griis_listed)
+        self.region_label = str(region_label)
+        self.region_min = max(int(region_min), 1)
+        self.region_iso3 = {str(c).strip().upper()
+                            for c in (region_iso3 or []) if isinstance(c, str)}
+        # number of region countries each species (row) is native in,
+        # from the checklist and from SInAS (union per country)
+        self.region_n = np.zeros(len(info), dtype=np.int32)
+        self.region_sources = []
+        region_parts = {}
+        if self.region_iso3:
+            if region_native is not None and len(region_native):
+                check({"gbif_id", "iso3"} <= set(region_native.columns),
+                      "region_native needs the columns gbif_id and iso3.")
+                rn = region_native.dropna(subset=["gbif_id", "iso3"])
+                row_of = {int(g): i for i, g in enumerate(info["gbif_id"])}
+                region_parts["checklist"] = pd.DataFrame({
+                    "row": rn["gbif_id"].astype(np.int64).map(row_of),
+                    "iso3": rn["iso3"].astype(str).str.strip().str.upper()})
+            if region_sinas_native and len(self.native_codes):
+                iso_arr = np.asarray(self.iso3 + [None], dtype=object)
+                region_parts["SInAS"] = pd.DataFrame({
+                    "row": self.native_codes // self.n_loc,
+                    "iso3": iso_arr[self.native_codes % self.n_loc]})
+        per_source = {}
+        for name, part in region_parts.items():
+            part = part.dropna(subset=["row", "iso3"])
+            part = part[part["iso3"].isin(self.region_iso3)]
+            region_parts[name] = part.assign(row=part["row"].astype(np.int64))
+            per_source[name] = region_parts[name].groupby("row")[
+                "iso3"].nunique()
+        if region_parts:
+            self.region_sources = list(region_parts)
+            both = pd.concat(region_parts.values(), ignore_index=True)
+            per_sp = both.groupby("row")["iso3"].nunique()
+            self.region_n[per_sp.index.to_numpy()] = per_sp.to_numpy()
+        reach = {name: int((counts >= max(int(region_min), 1)).sum())
+                 for name, counts in per_source.items()}
         self.report = {
             "actions": dict(self.actions),
             "native_records": int(len(self.native_codes)),
@@ -2861,6 +2947,15 @@ class ChecklistChecks:
             "alien_records": (int(len(self.alien_codes))
                               if self.has_alien else None),
             "native_nearby_km": self.nearby_km,
+            "region": {"label": self.region_label,
+                       "countries": sorted(self.region_iso3),
+                       "min_countries": self.region_min,
+                       "sources": list(self.region_sources),
+                       # species reaching the threshold with one source
+                       # alone, and with both combined
+                       "species_reaching_min_by_source": reach,
+                       "species_reaching_min": int(
+                           (self.region_n >= self.region_min).sum())},
             "griis": (dict(griis.attrs.get("report", {}))
                       if griis is not None else None),
             "locations_without_iso3": [n for n, c in zip(self.names,
@@ -3049,6 +3144,9 @@ class ChecklistChecks:
             regional = (~np.isin(sp, self.native_species)
                         & self._range_nearby(sp, c)
                         & ~(alien_km <= self.nearby_km))
+        in_region = code in self.region_iso3 if code else False
+        n_region = (self.region_n[sp] if in_region
+                    else np.zeros(len(sp), dtype=np.int32))
         out = pd.DataFrame({
             "check_native_target": self._has(self.native_codes, sp, [c]),
             "check_native_same_country": self._has(self.native_codes, sp,
@@ -3056,6 +3154,8 @@ class ChecklistChecks:
             "check_native_extra": self._has(self.extra_codes, sp, [c]),
             "check_native_nearby": nearby,
             "check_possible_regional_native": regional,
+            "check_native_region": n_region >= self.region_min,
+            "native_region_countries": n_region,
             "native_nearest_km": native_km,
             "native_nearest_location": names[native_loc],
             "alien_nearest_km": alien_km,
@@ -3079,6 +3179,8 @@ class ChecklistChecks:
                 ("possible_regional_native",
                  "check_possible_regional_native",
                  self.actions["regional_native"]),
+                ("native_region", "check_native_region",
+                 self.actions["region"]),
                 ("griis_listed", "griis_listed", self.actions["griis"]),
                 ("griis_invasive", "griis_invasive",
                  self.actions["griis"])):
@@ -3117,7 +3219,7 @@ class ChecklistChecks:
                                     "native in the location (SInAS)")
             reasons = reasons.where(
                 ~(flags["check_native_extra"] & (reasons == "")),
-                "native in the location (extra checklist)")
+                "in the location according to an extra checklist")
         if act["same_country"] == "drop":
             reasons = reasons.where(
                 ~(flags["check_native_same_country"] & (reasons == "")),
@@ -3132,6 +3234,12 @@ class ChecklistChecks:
                 "possible regional native: no native range on record, "
                 f"present within {self.nearby_km:.0f} km (GBIF) without an "
                 "alien record there")
+        if act["region"] == "drop":
+            reasons = reasons.where(
+                ~(flags["check_native_region"] & (reasons == "")),
+                f"widespread native: native in >= {self.region_min} "
+                f"{self.region_label} countries "
+                f"({' + '.join(self.region_sources) or 'no source'})")
         if act["griis"] == "drop" and scope == "location":
             reasons = reasons.where(
                 ~(flags["griis_listed"] & (reasons == "")),
@@ -3163,11 +3271,13 @@ class ChecklistChecks:
             "dropped_all": int(drop.sum()),
             "dropped_from_top": int(in_top.sum()),
             "dropped_native": int(dropped["reason"].str.startswith(
-                "native").sum()),
+                ("native", "in the location")).sum()),
             "dropped_regional_native": int(dropped["reason"].str.startswith(
                 "possible regional native").sum()),
             "dropped_griis": int(dropped["reason"].str.contains(
                 "GRIIS").sum()),
+            "dropped_region_native": int(dropped["reason"].str.startswith(
+                "widespread native").sum()),
             "flagged_in_list": int((head["check_flags"] != "").sum()),
             "flagged_native_same_country": int(
                 head["check_native_same_country"].sum()),
@@ -3175,6 +3285,8 @@ class ChecklistChecks:
             "flagged_possible_regional_native": int(
                 head["check_possible_regional_native"].sum()),
             "flagged_griis": int(head["griis_listed"].sum()),
+            "flagged_native_region": int(
+                head["check_native_region"].sum()),
         })
         return kept, dropped
 
@@ -3221,7 +3333,8 @@ def load_static_scanner(path, device=None, feature_chunk=4096,
     -------
     (Scanner, dict)
         The scanner, and the other checkpoint contents: ``format_version``,
-        ``meta``, ``config``, ``metrics``, ``model_card``, ``native_pairs``
+        ``meta``, ``config``, ``metrics``, ``model_card``, ``model_dims``
+        (the architecture the ensemble was rebuilt with), ``native_pairs``
         and ``location_iso3`` (the last three are None for format 4), and
         ``alien_pairs`` (None for checkpoints written before the "native
         nearby" columns; pass it to :class:`ChecklistChecks`).
@@ -3284,6 +3397,8 @@ def load_static_scanner(path, device=None, feature_chunk=4096,
         "format_version": version, "meta": meta, "config": config,
         "metrics": ckpt.get("metrics", {}),
         "model_card": ckpt.get("model_card"),
+        # architecture of the ensemble (land cover, trade gating, ...)
+        "model_dims": dict(ckpt.get("model_dims") or {}),
         "native_pairs": (None if native is None
                          else (np.asarray(native[0]), np.asarray(native[1]))),
         "location_iso3": ckpt.get("location_iso3"),
