@@ -29,7 +29,9 @@ Checkpoint format 8 (notebook 05 from 23 Nov 2026) adds the land-cover
 inputs: the ``landcover`` leaf (habitat match between a species' range
 and the target, from the 2015 land-cover shares of notebook 01) and the
 target's land-cover shares in the location context. Formats 4-7 load
-without them.
+without them. ``model_dims["relational_stream"]`` (notebook 05 from
+3 Dec 2026, the stream A ablation) is optional; checkpoints without it
+load with stream A on, as they were trained.
 
 Requires: torch, torch_geometric, numpy, pandas, tqdm (matplotlib only for
 ``plot_saliency_map``; pygbif only for the live GBIF check;
@@ -870,9 +872,16 @@ class InvasionRiskModel(nn.Module):
     habitat match), trade_species_attention (channel weights of the trade
     stream depend on the species embedding), trade_gating ("product",
     the default of older checkpoints, or "all": see
-    :class:`TradePathwayEncoder`) and pathway_prior (the ``trade_prior``
-    leaf enters the species gate). Stored in the checkpoint to rebuild
-    the model.
+    :class:`TradePathwayEncoder`), pathway_prior (the ``trade_prior``
+    leaf enters the species gate) and relational_stream (default True;
+    False removes stream A, the species embedding x location profile, from
+    the classifier: the ablation of notebook 05, Step 10c). Stored in the
+    checkpoint to rebuild the model.
+
+    Without the relational stream the ``co_latent`` and ``co_graph`` leaves
+    are not used. The species embedding still reaches the trade stream
+    when ``trade_species_attention`` is on (channel weights and the
+    species gate), so the graph encoder is still trained.
     """
 
     def __init__(self, dims):
@@ -886,16 +895,20 @@ class InvasionRiskModel(nn.Module):
         self.trade_by_species = bool(d.get("trade_species_attention", False))
         self.trade_gating = d.get("trade_gating", "product")
         self.use_pathway_prior = bool(d.get("pathway_prior", False))
+        self.use_relational = bool(d.get("relational_stream", True))
         check(not self.use_pathway_prior or self.trade_gating == "all",
               "pathway_prior needs trade_gating='all'")
         self.trade_encoder = TradePathwayEncoder(
             d["n_channels"], d["trade_latent_dim"], 32, d["src_dim"],
             sp_dim=sp if self.trade_by_species else 0,
             gating=self.trade_gating)
-        self.topo_stream = nn.Sequential(
+        # stream A (left out entirely when relational_stream is False, so
+        # the classifier has no input it could fill with a constant)
+        self.topo_stream = (nn.Sequential(
             nn.Linear(sp + d["co_latent_dim"] + self.n_co_graph, sp // 2),
             nn.GELU(),
             nn.Dropout(0.4), nn.Linear(sp // 2, sp // 4), nn.GELU())
+            if self.use_relational else None)
         self.niche_stream = nn.Sequential(
             nn.Linear(nn_ * 3 + d["n_koppen"] + self.n_landcover, sp),
             nn.GELU(),
@@ -922,7 +935,8 @@ class InvasionRiskModel(nn.Module):
             self.climate_gate = nn.Sequential(
                 nn.Linear(1 + nn_, nn_ * 2), nn.GELU(),
                 nn.Linear(nn_ * 2, 1), nn.Sigmoid())
-        combined = sp // 4 + sp // 2 + nn_ + sp // 4 + 8 + 8 + 8
+        combined = ((sp // 4 if self.use_relational else 0)
+                    + sp // 2 + nn_ + sp // 4 + 8 + 8 + 8)
         self.classifier = nn.Sequential(
             nn.Linear(combined, combined // 2), nn.GELU(), nn.Dropout(0.2),
             nn.Linear(combined // 2, 1))
@@ -957,20 +971,24 @@ class InvasionRiskModel(nn.Module):
                                    x["target_climate"])
         gate = self.gate(x["niche_mean"], x["niche_std"],
                          x["target_climate"])
-        topo_in = [x["sp_emb"], x["co_latent"]]
-        if self.n_co_graph:
-            topo_in.append(x["co_graph"])
-        topo = self.topo_stream(torch.cat(topo_in, dim=-1))
         scale = None  # soft gate: applied to A, D, E and G
-        if self.gate_mode == "learned":
-            topo = topo * (gate.detach() if detach_gate else gate)
-        elif self.gate_mode == "soft":
+        if self.gate_mode == "soft":
             scale = self.gate_floor + (1.0 - self.gate_floor) * gate
-            topo = topo * scale
-        if self.training and self.topo_dropout > 0:
-            keep = (torch.rand(topo.shape[0], 1, device=topo.device)
-                    > self.topo_dropout).float()
-            topo = topo * keep
+        streams = []
+        if self.use_relational:
+            topo_in = [x["sp_emb"], x["co_latent"]]
+            if self.n_co_graph:
+                topo_in.append(x["co_graph"])
+            topo = self.topo_stream(torch.cat(topo_in, dim=-1))
+            if self.gate_mode == "learned":
+                topo = topo * (gate.detach() if detach_gate else gate)
+            elif scale is not None:
+                topo = topo * scale
+            if self.training and self.topo_dropout > 0:
+                keep = (torch.rand(topo.shape[0], 1, device=topo.device)
+                        > self.topo_dropout).float()
+                topo = topo * keep
+            streams.append(topo)
         niche_in = [x["niche_mean"], x["target_climate"], z.abs(),
                     x["koppen"]]
         if self.n_landcover:
@@ -987,8 +1005,8 @@ class InvasionRiskModel(nn.Module):
         prox = self.proximity_proj(x["proximity"])
         if scale is not None:
             trade, bio, prox = trade * scale, bio * scale, prox * scale
-        logits = self.classifier(torch.cat(
-            [topo, niche, suit, trade, bio, ctx, prox], dim=-1)).squeeze(-1)
+        streams += [niche, suit, trade, bio, ctx, prox]
+        logits = self.classifier(torch.cat(streams, dim=-1)).squeeze(-1)
         return logits, gate.squeeze(-1)
 
 
